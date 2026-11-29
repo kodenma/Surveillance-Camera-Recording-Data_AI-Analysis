@@ -1,80 +1,136 @@
 # 防犯カメラ AI 異常検知システム (Surveillance AI Monitor)
 
-本プロジェクトは、定点防犯カメラの録画映像から異常や不審な動きを自動解析・検出するデスクトップ GUI アプリケーションです。
+本プロジェクトは、定点防犯カメラの録画映像から異常や不審な動きを自動解析・検出する Windows 11 向けデスクトップ GUI アプリケーションです。
 
-**YOLO (Ultralytics / OpenVINO)** による高速・高精度な物体検知（人物・車両・動物等）と、**LM Studio** で動作するローカル多角言語モデル（VLM: Vision-Language Model）を連携させることで、プライバシーを保護した完全ローカル環境での高度な時系列・文脈解析を実現します。
+**YOLO (Ultralytics / OpenVINO / CUDA)** による高速な一次物体検知と、**LM Studio** で動作するローカル VLM（Vision-Language Model：`google/gemma-4-e4b` 等）による二次文脈解析を組み合わせ、プライバシーを保った完全ローカル環境での長時間録画解析を実現します。
 
 ---
 
 ## 💡 主な特長 (Features)
 
-- **YOLO × LM Studio (VLM) のハイブリッド解析**
-  - **第1段階:** YOLO が映像内の人物や車両などの対象オブジェクトを高速に検知。
-  - **第2段階:** 検知された前後のフレーム群を LM Studio（Gemma 4 等）へ送信し、「侵入・不審行為・滞留」などの文脈や異常の有無を AI が多角的に判定。
-- **マルチハードウェア自動検出 & アクセラレーション**
-  - PC の構成を自動スキャンし、Intel iGPU / Intel NPU (OpenVINO)、NVIDIA dGPU (CUDA)、CPU から最適な推論デバイスを選択可能。
-- **動的フレームサンプリング（高精度キャプチャ）**
-  - 通常時は指定間隔（例: 0.5秒）で軽量スキャンし、物体検知時には自動で追跡モード（高頻度サンプリング）へ切り替えて前後の詳細な動きをキャプチャ。
-- **実時刻を反映した画像保存・ログ出力**
-  - 動画ファイル構造・タイムスタンプから実際の撮影日時を復元し、撮影日時入りのファイル名保存および CSV ログを出力。
-- **直感的な CustomTkinter GUI**
-  - 検出対象クラスの一覧モーダル選択、依存ライブラリの自動チェック＆修復、AI によるパラメータ自動最適化、プログレスバーによる進捗視認性を完備。
+- **YOLO × LM Studio (VLM) ハイブリッド非同期解析**
+  - **第1段階 (YOLO)**: 動画を時系列順に 1 本ずつ高速デコード（`cap.grab()` 最適化＋即時動的サンプリング）し、対象物体を検知。
+  - **静止物体フィルタ (IoU追跡＋局所ROI動き検証)**: 画面内に複数台の駐車車両が映り続ける定点カメラでも、静止車両や信頼度境界での検出チラつきを高精度に除外し、無駄な VLM 送信を抑制します。人物（`person`）は立ち止まり（滞留）を見逃さない保護オプションを標準搭載しています。
+  - **第2段階 (LM Studio VLM)**: 検知イベントを非同期ワーカーから各フレームの番号・撮影日時メタデータ付きで LM Studio へ送信。思考モデル（Gemma 4 等）向けに `reasoning_effort="none"` 高速モードを備え、高速かつ安定した異常判定・要約を行います。
+- **Windows 11 異種マルチハードウェア動的並列 YOLO & YOLO26 フルラインナップ**
+  - PC 構成を実動作チェック付きで自動判定し、**Intel NPU (OpenVINO `npu`)**、**Intel iGPU (OpenVINO `xpu`)**、**NVIDIA dGPU (CUDA FP16 `quantize=16`)**、**CPU (OpenVINO / PyTorch)** からチェックボックスで複数同時選択が可能。
+  - 例：`NPU + iGPU + dGPU` の 3 基並列スキャンにより、動画単位の動的ワークスティーリングで時系列を崩さず **単体比約 1.6 倍（推論合計 150 fps 超）** に高速化できます。
+  - **YOLO26 全ラインナップ対応**: `yolo26n.pt` / `yolo26s.pt` / `yolo26m.pt` / `yolo26l.pt` / `yolo26x.pt` に全対応。OpenVINO は `batch=1, dynamic=False, quantize=16`（NPU LATENCY モード自動最適化）、CUDA は警告なしの `quantize=16` FP16 推論＋一括 GPU→CPU 転送で高速化。大型モデルで NPU メモリ不足時は `npu → xpu → cpu` へ自動フォールバックします。
+  - **省メモリ 50 件 AI 処理待ちキュー & 10 枚バッチ**: VLM キュー投入時に生フレームを即時 JPEG 圧縮保持することで、50 件（最大 500 枚）先行バッファリングしてもメモリ消費を約 200MB 程度に抑え、YOLO 並列スキャンを止めずに処理できます。
+  - OpenVINO モデル（既定 FP16）は初回のみ変換して `openvino_cache/` にキャッシュし、2回目以降は即座に再利用します。
+- **解析実行中の柔軟なリアルタイム制御 & ゼロ負荷プレビュー**
+  - **一時停止 / 再開ボタン (`⏸ 一時停止` / `▶ 再開`)**: YOLO ワーカーと VLM ワーカー双方を安全な区切りで一時停止でき、ETA（残り時間）や最終平均 FPS から停止時間を自動除外します。
+  - **実行中ホットリロード & 動的デバイス追加/離脱**: 解析を止めずに、並列推論デバイスのチェック ON/OFF（実行中の動的合流・優雅離脱）や、信頼度閾値・サンプリング間隔・静止物体フィルタ・対象クラス・VLM バッチ枚数・プロンプト等の詳細設定をリアルタイム反映できます。
+  - **変更不可項目のロック＆ツールチップ表示**: 実行中に変更できない項目（動画/保存フォルダ・YOLO モデル・imgsz・OpenVINO 量子化・キュー上限等）は自動的にグレーアウトされ、カーソルを合わせると「🔒 実行中のため変更できません」の理由付きツールチップを表示します。
+  - **🖼️ 画像プレビュータブ（非選択時完全ゼロ負荷）**: 保存された異常画像・人物画像をフィルタ（「すべて / 異常のみ / 人物のみ」）・スライドショー再生・シークバー・CSV の AI 概要表示付きで閲覧可能。**プレビュータブが選択されている間のみ動作**し、別タブへ切り替えると全タイマー停止＆画像・CSV メモリを即座に解放するため解析速度へ一切影響しません。
+- **Windows 11 実用・安定化機能**
+  - **ベンチマーク実測付き AI 自動最適設定**: 動画フォルダから複数本を均等サンプリングし、YOLO 実測 FPS・静止物体傾向・LM Studio 実測応答時間に基づいて詳細設定 21 項目を最適化（8GB RAM 機での省メモリ自動抑制にも対応）。結果確認ウィンドウで全項目チェック済みの状態から適用項目を自由に選択可能。
+  - **リアルタイム速度メトリクス表示**: プログレスバー直下に YOLO 移動平均 FPS（並列時デバイス別内訳）・フレーム当たり AI 判定時間（秒/枚）・待機キュー数・異常/保存件数をリアルタイム表示。
+  - **詳細設定ホバーツールチップ**: 詳細設定タブの全項目と主要コントロールに、マウスカーソルを合わせるだけで意味・上げ下げの影響・目安を表示。
+  - 日本語（全角）パス完全対応の画像保存（衝突防止付き）および Excel 対応 UTF-8 BOM 付き構造化 CSV (`detection_log.csv`) 出力。Program Files 等の読み取り専用配置時は `%LOCALAPPDATA%\SurveillanceAIMonitor` へ自動フォールバック。
+  - 解析中の Windows 自動スリープ抑止（`SetThreadExecutionState`）、長時間稼働時のログ自動ローテーション＆定期 GC。
+  - 設定の自動永続化（`config.json`）、COCO 全 80 クラス＋独自カスタムクラス選択、150% DPI ノート PC 対応の自動ウィンドウサイズ調整、依存ライブラリ環境診断タブを搭載。
 
 ---
 
-## 🚀 使い方 (Quick Start)
+## 🚀 セットアップと起動 (Windows 11 推奨手順)
 
-### 1. 依存ライブラリのインストール
-Python 3.10 以上がインストールされている環境で、以下を実行します。
+### 前提条件
+- **Windows 11 (64bit)**
+- **LM Studio** がインストール済みで、VLM モデル（例：`google/gemma-4-e4b`）をロードし Local Server（既定 `http://localhost:1234`）が起動していること
+- **Python 3.12**（未導入の場合は PowerShell で `winget install -e --id Python.Python.3.12 --scope user`）
 
+### 1. ワンクリック環境構築（推奨）
+
+フォルダ内の **`setup_windows.bat`** をダブルクリックして実行します。
+
+- Windows の 260 文字パス長制限（MAX_PATH）を回避するため、`%LOCALAPPDATA%\SurveillanceAIMonitor\venv` に仮想環境を自動構築します。
+- NVIDIA GPU の有無を自動判定し、RTX 50 系（Blackwell）を含む CUDA 12.8 対応 PyTorch または標準 PyTorch と依存ライブラリを一括導入します。
+
+手動で構築する場合:
 ```cmd
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 ```
 
-### 2. アプリケーションの起動
+### 2. GUI アプリケーションの起動
 
+- **`start_monitor.bat`** をダブルクリック（コンソール非表示で GUI が起動します）
+- またはコマンドラインから起動:
 ```cmd
 python yolo_ai_monitor_gui.py
 ```
 
+### 3. CLI（コマンドライン）モードでの実行
+
+バッチ処理やスケジュール実行向けにヘッドレス実行（複数デバイス並列指定対応）にも対応しています:
+```cmd
+python yolo_ai_monitor_gui.py --cli --video-dir "C:\path\to\videos" --save-dir "C:\path\to\output" --devices ov_npu,ov_gpu,cuda --batch-size 10 --queue-size 50
+```
+
 ---
 
-## 📦 Windows用 EXEファイル化（ビルド・コンパイル）手順
+## ⚙️ LM Studio 速度優先のおすすめ設定 (Gemma 4 E4B)
 
-Python 環境が入っていない Windows PC でもプログラムを直接起動できるように、実行ファイル（`.exe`）に変換する手順です。
+LM Studio のモデル読み込み設定で以下を調整すると、複数フレーム解析が大幅に高速化します。
 
-### 1. ビルドツールの準備
+- **GPUオフロード**: 最大（全層 GPU オフロード）
+- **Max Concurrent Predictions**: `1`（Unified KV Cache は `OFF`）
+- **Context Checkpoints**: `0`（または `1`）
+- **コンテキスト長**: `8192`（VRAM 8GB 機で溢れる場合は `4096`〜`6144`）
+- **Flash Attention / KVキャッシュをGPUにオフロード**: `ON`
+- **アイドル時自動アンロード (TTL)**: `OFF`
+- 本アプリ「⚙️ 詳細設定」の **「⚡ 高速モード（AIの思考プロセスを抑制）」** は既定 `ON` のまま使用してください。
+
+---
+
+## 📦 Windows 用 EXE ファイル化（ビルド手順）
+
+Python 環境が入っていない他の Windows 11 PC へ配布する場合は、**`build_exe.bat`** を実行してください。  
+（`customtkinter`・`ultralytics`・`openvino` のプラグイン DLL 一式を漏れなく同梱してビルドします）
 
 ```cmd
-pip install -r requirements.txt
-pip install pyinstaller
+pyinstaller --noconfirm --clean --onedir --windowed --noupx --name "SurveillanceAIMonitor" ^
+  --collect-all customtkinter --collect-all ultralytics --collect-all openvino --collect-all cv2 ^
+  --collect-submodules surveillance_monitor --hidden-import PIL._tkinter_finder --exclude-module pytest ^
+  yolo_ai_monitor_gui.py
 ```
 
-### 2. EXEファイルへのコンパイル
+完了後、`dist\SurveillanceAIMonitor` フォルダ全体を ZIP 圧縮して他 PC へ配布できます（**`.exe` 単体だけでは `_internal` フォルダが不足して起動しないため、必ずフォルダ全体で移動してください**）。
 
-以下のコマンドを実行します。
+---
 
-```cmd
-pyinstaller --noconfirm --onedir --windowed --collect-all customtkinter yolo_ai_monitor_gui.py
+## 📁 プロジェクト構成
+
+```text
+├── yolo_ai_monitor_gui.py       # メインエントリポイント (GUI / CLI 両対応)
+├── yolo_ai_monitor_gui_beta.py  # 互換ランチャー（メイン版へ統合済み）
+├── setup_windows.bat            # Windows 向け自動セットアップ
+├── start_monitor.bat            # GUI ワンクリック起動
+├── build_exe.bat                # PyInstaller EXE ビルド
+├── requirements.txt             # 依存ライブラリ一覧
+├── surveillance_monitor/        # コアモジュール群
+│   ├── constants.py             # COCO全80クラス・既定プロンプト等
+│   ├── config.py                # 設定データモデル・config.json 永続化・検証
+│   ├── system_utils.py          # マルチHW検出・日本語パス保存・スリープ抑止
+│   ├── video_utils.py           # 動画走査・撮影日時復元・高速デコード
+│   ├── detector.py              # YOLO推論・OpenVINOキャッシュ・静止物体追跡
+│   ├── vlm_client.py            # LM Studio API連携・応答パーサー
+│   ├── auto_tuner.py            # 実動画ベンチマーク付き AI 詳細自動最適化
+│   ├── tooltips.py              # ホバーツールチップ（動的ロック通知対応）・設定解説辞書
+│   ├── preview_tab.py           # 保存画像プレビュー再生タブ（非選択時完全ゼロ負荷）
+│   ├── pipeline.py              # 動的マルチHW並列・一時停止/再開・実行中設定反映パイプライン
+│   └── gui.py                   # CustomTkinter 4タブGUI・自動設定選択モーダル
+└── tests/
+    └── test_core.py             # コア機能自動単体テスト (pytest)
 ```
-
-### 3. 完成ファイルの確認
-
-実行完了後、`dist/yolo_ai_monitor_gui` フォルダ内に **`yolo_ai_monitor_gui.exe`** が生成されます。
-
-> **配布時の注意:** 他の PC へ配布する場合は、`.exe` 単体ではなく **`yolo_ai_monitor_gui` フォルダ全体** を zip 等で圧縮して共有してください。
 
 ---
 
 ## ⚠️ 免責事項・サポート方針 (Disclaimer & Support)
 
-- **無保証・自己責任**
-  本プログラムは**個人の趣味および技術検証目的**で制作されたものであり、動作の保証やサポート・問合せ対応等は一切行いません。本プログラムの利用により生じたいかなる損害・トラブル・データ消失等についても、製作者は一切の責任を負いません。ご利用はすべて自己責任でお願いいたします。
-
-- **更新について**
-  機能追加や不具合修正、リポジトリの更新は製作者の気まぐれ・不定期（自己ペース）で行われます。機能要望（Issue）やプルリクエスト（PR）への対応をお約束するものではありませんので、あらかじめご了承ください。
-
----
+- **無保証・自己責任**  
+  本プログラムは個人の趣味および技術検証目的で制作されたものであり、動作の保証やサポート・問合せ対応等は一切行いません。ご利用はすべて自己責任でお願いいたします。
 
 ## 📄 ライセンス (License)
 
