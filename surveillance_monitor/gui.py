@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import datetime
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from tkinter import filedialog, messagebox
@@ -31,11 +32,18 @@ from .constants import (
 )
 from .pipeline import AnalysisPipeline, PipelineStats, ProgressSnapshot
 from .preview_tab import ImagePreviewTab
+from .runtime_manager import (
+    BackendStatus,
+    execute_backend_action,
+    get_backend_status,
+    launch_deferred_backend_updater,
+)
 from .system_utils import (
     HardwareDevice,
     check_required_packages,
     detect_hardware_devices,
     ensure_stdio_for_windowed_exe,
+    get_app_base_dir,
     get_nvidia_vram_usage,
     get_writable_data_dir,
     open_folder_in_explorer,
@@ -449,6 +457,119 @@ class AutoTuneResultWindow(ctk.CTkToplevel):
                 applied_items.append(item)
         self.on_apply_callback(updates, applied_items)
         self.destroy()
+
+
+class BackendInstallDialog(ctk.CTkToplevel):
+    """OpenVINO / NVIDIA CUDA 12.8 をオンデマンド導入・削除する進捗ダイアログ。"""
+
+    def __init__(
+        self,
+        parent,
+        action: str,
+        title_text: str,
+        on_done_callback: Callable[[bool, str, bool], None],
+    ) -> None:
+        super().__init__(parent)
+        self.title("推論バックエンド管理")
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        w, h = 620, 390
+        self.geometry(f"{w}x{h}+{max(20, (sw - w) // 2)}+{max(20, (sh - h) // 2)}")
+        self.minsize(540, 340)
+        self.transient(parent)
+        self.grab_set()
+
+        self.action = action
+        self.on_done_callback = on_done_callback
+        self.cancel_event = threading.Event()
+        self._running = True
+
+        root = ctk.CTkFrame(self)
+        root.pack(fill="both", expand=True, padx=14, pady=12)
+
+        ctk.CTkLabel(
+            root, text=title_text, font=(UI_FONT, 13, "bold"), text_color="#38BDF8", anchor="w"
+        ).pack(fill="x", padx=6, pady=(4, 6))
+
+        self.lbl_status = ctk.CTkLabel(
+            root, text="準備しています...", font=(UI_FONT, 11), anchor="w"
+        )
+        self.lbl_status.pack(fill="x", padx=6, pady=(0, 4))
+
+        self.pbar = ctk.CTkProgressBar(root)
+        self.pbar.set(0.05)
+        self.pbar.pack(fill="x", padx=6, pady=(0, 8))
+
+        self.txt_log = ctk.CTkTextbox(root, font=(MONO_FONT, 10))
+        self.txt_log.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+
+        self.btn_close = ctk.CTkButton(
+            root, text="中断する", width=110, fg_color="#475569", command=self._on_cancel
+        )
+        self.btn_close.pack(anchor="e", padx=6)
+
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.after(80, self._start_worker)
+
+    def _log(self, msg: str) -> None:
+        def _do() -> None:
+            try:
+                self.txt_log.insert("end", msg + "\n")
+                self.txt_log.see("end")
+            except Exception:
+                pass
+
+        try:
+            self.after(0, _do)
+        except Exception:
+            pass
+
+    def _prog(self, ratio: float, text: str) -> None:
+        def _do() -> None:
+            try:
+                self.pbar.set(max(0.0, min(1.0, ratio)))
+                self.lbl_status.configure(text=text)
+            except Exception:
+                pass
+
+        try:
+            self.after(0, _do)
+        except Exception:
+            pass
+
+    def _start_worker(self) -> None:
+        def _worker() -> None:
+            ok, msg, needs_restart = execute_backend_action(
+                action=self.action,
+                on_log=self._log,
+                on_progress=self._prog,
+                cancel_event=self.cancel_event,
+            )
+
+            def _finish() -> None:
+                self._running = False
+                self.lbl_status.configure(text=("✅ " if ok else "❌ ") + msg)
+                self.btn_close.configure(
+                    text="閉じる",
+                    fg_color="#16A34A" if ok else "#475569",
+                    state="normal",
+                )
+                self.on_done_callback(ok, msg, needs_restart)
+
+            try:
+                self.after(0, _finish)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="BackendInstaller", daemon=True).start()
+
+    def _on_cancel(self) -> None:
+        if self._running:
+            self.cancel_event.set()
+            self._log("⏹️ キャンセル要求を送信しました...")
+            self.btn_close.configure(state="disabled")
+        else:
+            self.destroy()
 
 
 class SurveillanceAIMonitorApp(ctk.CTk):
@@ -1249,6 +1370,70 @@ class SurveillanceAIMonitorApp(ctk.CTk):
         self.text_hw_report.configure(state="disabled")
         self.text_hw_report.pack(fill="x", padx=10, pady=(0, 10))
 
+        # オンデマンド推論バックエンド管理カード (OpenVINO / NVIDIA CUDA 12.8)
+        be_box = ctk.CTkFrame(scroll)
+        be_box.pack(fill="x", padx=8, pady=6)
+        be_hdr = ctk.CTkFrame(be_box, fg_color="transparent")
+        be_hdr.pack(fill="x", padx=10, pady=(8, 4))
+        ctk.CTkLabel(
+            be_hdr,
+            text="⚡ 推論バックエンド管理（オンデマンド導入・軽量化）",
+            font=(UI_FONT, 13, "bold"),
+        ).pack(side="left")
+        ctk.CTkLabel(
+            be_hdr,
+            text="※必要なアクセラレータだけ後から追加ダウンロードできます",
+            text_color="#94A3B8",
+            font=(UI_FONT, 10),
+        ).pack(side="right")
+
+        ov_row = ctk.CTkFrame(be_box, fg_color="#1E293B")
+        ov_row.pack(fill="x", padx=10, pady=4)
+        self.lbl_be_ov_status = ctk.CTkLabel(
+            ov_row,
+            text="OpenVINO (Intel NPU / iGPU / CPU 高速化): 確認中...",
+            anchor="w",
+            font=(UI_FONT, 11),
+        )
+        self.lbl_be_ov_status.pack(side="left", fill="x", expand=True, padx=10, pady=7)
+        self.btn_be_ov_action = ctk.CTkButton(
+            ov_row,
+            text="確認中",
+            width=165,
+            fg_color="#475569",
+            state="disabled",
+            command=self._on_be_ov_clicked,
+        )
+        self.btn_be_ov_action.pack(side="right", padx=8, pady=5)
+
+        cu_row = ctk.CTkFrame(be_box, fg_color="#1E293B")
+        cu_row.pack(fill="x", padx=10, pady=(4, 10))
+        self.lbl_be_cuda_status = ctk.CTkLabel(
+            cu_row,
+            text="NVIDIA CUDA (13 / 12.8 自動判定): 確認中...",
+            anchor="w",
+            font=(UI_FONT, 11),
+        )
+        self.lbl_be_cuda_status.pack(side="left", fill="x", expand=True, padx=10, pady=7)
+        self.btn_be_cuda_upgrade = ctk.CTkButton(
+            cu_row,
+            text="",
+            width=152,
+            fg_color="#7C3AED",
+            hover_color="#6D28D9",
+            command=lambda: self._on_request_backend_action("install_cuda"),
+        )
+        self.btn_be_cuda_action = ctk.CTkButton(
+            cu_row,
+            text="確認中",
+            width=165,
+            fg_color="#475569",
+            state="disabled",
+            command=self._on_be_cuda_clicked,
+        )
+        self.btn_be_cuda_action.pack(side="right", padx=8, pady=5)
+        self._backend_status: Optional[BackendStatus] = None
+
         pkg_box = ctk.CTkFrame(scroll)
         pkg_box.pack(fill="x", padx=8, pady=6)
 
@@ -1275,14 +1460,37 @@ class SurveillanceAIMonitorApp(ctk.CTk):
         ctk.CTkLabel(
             meta_box,
             text=(
-                f"ライセンス: AGPL-3.0 License\n"
+                f"ライセンス: GNU Affero General Public License v3.0 (AGPL-3.0)\n"
+                f"法的通知: 本ソフトウェアは完全無保証 (WITHOUT ANY WARRANTY) で提供されます。\n"
+                f"          AGPL-3.0 の条件下で複製・改変・再配布が可能です（詳細は同梱の LICENSE / THIRD_PARTY_NOTICES.md を参照）。\n"
                 f"データ保存先: {self.data_dir}\n"
                 f"GitHub: {GITHUB_URL}"
             ),
             justify="left",
             anchor="w",
             font=(UI_FONT, 11),
-        ).pack(anchor="w", padx=10, pady=10)
+        ).pack(anchor="w", padx=10, pady=(10, 6))
+
+        lic_btn_row = ctk.CTkFrame(meta_box, fg_color="transparent")
+        lic_btn_row.pack(fill="x", padx=10, pady=(0, 10))
+        ctk.CTkButton(
+            lic_btn_row,
+            text="📄 LICENSE (AGPL-3.0) を開く",
+            width=190,
+            height=28,
+            fg_color="#475569",
+            hover_color="#334155",
+            command=lambda: self._open_doc_file("LICENSE"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            lic_btn_row,
+            text="📄 THIRD_PARTY_NOTICES を開く",
+            width=210,
+            height=28,
+            fg_color="#475569",
+            hover_color="#334155",
+            command=lambda: self._open_doc_file("THIRD_PARTY_NOTICES.md"),
+        ).pack(side="left")
 
     def _start_async_startup_probe(self) -> None:
         """ウィンドウ即表示後にバックグラウンドでハードウェア検出とパッケージ診断を行う。"""
@@ -1290,6 +1498,7 @@ class SurveillanceAIMonitorApp(ctk.CTk):
         def _worker() -> None:
             devs, default_dev, notes = detect_hardware_devices()
             pkg_report = check_required_packages()
+            be_status = get_backend_status()
 
             def _apply_probe_results() -> None:
                 if self._is_closing:
@@ -1297,12 +1506,14 @@ class SurveillanceAIMonitorApp(ctk.CTk):
                 self.hw_devices = devs
                 self.default_hw_device = default_dev
                 self.hw_notes = notes
-                self.hw_by_label = {d.label: d for d in devs}
-                self.hw_by_key = {d.key: d for d in devs}
+                self.hw_by_label = {d.label: d for d in devs if d.available}
+                self.hw_by_key = {d.key: d for d in devs if d.available}
+                self._backend_status = be_status
                 self._hw_ready = True
 
                 self._rebuild_device_checkboxes()
                 self._update_hw_report_box()
+                self._update_backend_manager_card(be_status)
                 self._render_package_report(pkg_report)
 
                 if not self._is_running and not self._is_auto_tuning:
@@ -1340,30 +1551,249 @@ class SurveillanceAIMonitorApp(ctk.CTk):
             "torch_cpu": "CPU (PyTorch)",
         }
         for dev in self.hw_devices:
-            var = ctk.BooleanVar(value=(dev.key in valid_keys))
-            self.device_check_vars[dev.key] = var
-            chk = ctk.CTkCheckBox(
-                self.dev_checkbox_box,
-                text=short_labels.get(dev.key, dev.label),
-                variable=var,
-                font=(UI_FONT, 11),
-                width=20,
-                command=lambda k=dev.key: self._on_device_checkbox_toggled(k),
+            if dev.available:
+                var = ctk.BooleanVar(value=(dev.key in valid_keys))
+                self.device_check_vars[dev.key] = var
+                chk = ctk.CTkCheckBox(
+                    self.dev_checkbox_box,
+                    text=short_labels.get(dev.key, dev.label),
+                    variable=var,
+                    font=(UI_FONT, 11),
+                    width=20,
+                    command=lambda k=dev.key: self._on_device_checkbox_toggled(k),
+                )
+                chk.pack(side="left", padx=(0, 14), pady=2)
+                tip_extra = (
+                    f"【{dev.label}】\n"
+                    f"バックエンド: {dev.backend} (device='{dev.device_arg}')\n"
+                    f"ハードウェア: {dev.detail}\n\n"
+                    + SETTING_TOOLTIPS["selected_device_keys"]
+                )
+                attach_tooltip(chk, tip_extra)
+            elif dev.install_backend:
+                rec_cu_lbl = (
+                    self._backend_status.recommended_cuda.label
+                    if self._backend_status is not None
+                    else "CUDA"
+                )
+                btn_label = (
+                    f"⬇ {rec_cu_lbl}導入 (~2.8GB)"
+                    if dev.install_backend == "cuda"
+                    else "⬇ OpenVINO導入 (~250MB)"
+                )
+                action_name = (
+                    "install_cuda" if dev.install_backend == "cuda" else "install_openvino"
+                )
+                btn_dl = ctk.CTkButton(
+                    self.dev_checkbox_box,
+                    text=btn_label,
+                    height=26,
+                    width=172,
+                    fg_color="#7C3AED" if dev.install_backend == "cuda" else "#0284C7",
+                    hover_color="#6D28D9" if dev.install_backend == "cuda" else "#0369A1",
+                    font=(UI_FONT, 11, "bold"),
+                    command=lambda act=action_name: self._on_request_backend_action(act),
+                )
+                btn_dl.pack(side="left", padx=(0, 10), pady=2)
+                attach_tooltip(
+                    btn_dl,
+                    f"【{dev.label} — オンデマンド導入】\n"
+                    f"{dev.detail}\n"
+                    "クリックすると実行PCに最適なランタイムを自動判定してダウンロード・有効化します。",
+                )
+
+    def _update_backend_manager_card(self, status: BackendStatus) -> None:
+        if status.openvino_installed:
+            self.lbl_be_ov_status.configure(
+                text=f"✅ OpenVINO (Intel NPU / iGPU / CPU 高速化): 導入済み (v{status.openvino_version})",
+                text_color="#4ADE80",
             )
-            chk.pack(side="left", padx=(0, 14), pady=2)
-            tip_extra = (
-                f"【{dev.label}】\n"
-                f"バックエンド: {dev.backend} (device='{dev.device_arg}')\n"
-                f"ハードウェア: {dev.detail}\n\n"
-                + SETTING_TOOLTIPS["selected_device_keys"]
+            self.btn_be_ov_action.configure(
+                text="🗑 削除して軽量化",
+                fg_color="#475569",
+                hover_color="#334155",
+                state="normal",
             )
-            attach_tooltip(chk, tip_extra)
+        else:
+            self.lbl_be_ov_status.configure(
+                text="⬜ OpenVINO (Intel NPU / iGPU / CPU 高速化): 未導入（約 250 MB）",
+                text_color="#E2E8F0",
+            )
+            self.btn_be_ov_action.configure(
+                text="⬇ OpenVINO を導入",
+                fg_color="#0284C7",
+                hover_color="#0369A1",
+                state="normal",
+            )
+
+        rec_cu = status.recommended_cuda
+        try:
+            self.btn_be_cuda_upgrade.pack_forget()
+        except Exception:
+            pass
+
+        if status.cuda_installed:
+            gpu_txt = f" / {status.nvidia_gpu_name}" if status.nvidia_gpu_name else ""
+            cur_tag = (status.torch_version or "").lower()
+            can_upgrade_13 = (
+                status.nvidia_gpu_name is not None
+                and rec_cu.tag.startswith("cu13")
+                and "+cu13" not in cur_tag
+            )
+            extra_hint = f"  [推奨: {rec_cu.label} 対応可]" if can_upgrade_13 else ""
+            self.lbl_be_cuda_status.configure(
+                text=f"✅ NVIDIA CUDA: 導入済み (torch {status.torch_version}{gpu_txt}){extra_hint}",
+                text_color="#4ADE80",
+            )
+            if can_upgrade_13:
+                self.btn_be_cuda_upgrade.configure(
+                    text=f"⬆ {rec_cu.label} へ更新",
+                    state="normal",
+                )
+                self.btn_be_cuda_upgrade.pack(side="right", padx=(0, 4), pady=5)
+            self.btn_be_cuda_action.configure(
+                text="↩ 軽量 CPU 版へ切替",
+                fg_color="#475569",
+                hover_color="#334155",
+                state="normal",
+            )
+        elif status.nvidia_gpu_name:
+            drv_txt = f"Driver {status.nvidia_driver_version}" if status.nvidia_driver_version else ""
+            cc_txt = f" / CC {status.nvidia_compute_cap}" if status.nvidia_compute_cap else ""
+            detail_s = f" ({drv_txt}{cc_txt})" if drv_txt else ""
+            self.lbl_be_cuda_status.configure(
+                text=f"⬜ NVIDIA {rec_cu.label} [自動判定]: 未導入 — {status.nvidia_gpu_name}{detail_s}",
+                text_color="#FDE68A",
+            )
+            self.btn_be_cuda_action.configure(
+                text=f"⬇ {rec_cu.label} を導入 (~2.8GB)",
+                fg_color="#7C3AED",
+                hover_color="#6D28D9",
+                state="normal",
+            )
+        else:
+            self.lbl_be_cuda_status.configure(
+                text="— NVIDIA CUDA: NVIDIA GPU 未検出のため不要（軽量 CPU 版のまま動作）",
+                text_color="#94A3B8",
+            )
+            self.btn_be_cuda_action.configure(
+                text="GPU 未検出",
+                fg_color="#334155",
+                state="disabled",
+            )
+
+    def _on_be_ov_clicked(self) -> None:
+        if self._backend_status is None:
+            return
+        act = "remove_openvino" if self._backend_status.openvino_installed else "install_openvino"
+        self._on_request_backend_action(act)
+
+    def _on_be_cuda_clicked(self) -> None:
+        if self._backend_status is None:
+            return
+        act = "switch_torch_cpu" if self._backend_status.cuda_installed else "install_cuda"
+        self._on_request_backend_action(act)
+
+    def _on_request_backend_action(self, action: str) -> None:
+        if self._is_running or self._is_auto_tuning:
+            messagebox.showinfo(
+                "実行中のため操作不可",
+                "解析または自動設定の実行中です。停止してからバックエンドを変更してください。",
+            )
+            return
+
+        if getattr(sys, "frozen", False):
+            messagebox.showinfo(
+                "オフライン同梱版",
+                "現在オフライン同梱 EXE で実行中のため、オンデマンド導入にはランチャー版 EXE または Python 環境をご利用ください。",
+            )
+            return
+
+        rec_cu = (
+            self._backend_status.recommended_cuda
+            if self._backend_status is not None
+            else get_backend_status().recommended_cuda
+        )
+        confirm_map = {
+            "install_openvino": (
+                "OpenVINO のオンデマンド導入",
+                "OpenVINO ランタイム（約 250 MB）をダウンロードして導入しますか？\n"
+                "導入後は Intel NPU / Intel iGPU / CPU での YOLO 推論が高速化します。",
+                "⚡ OpenVINO ランタイムをダウンロード＆導入中 (約 250 MB)",
+            ),
+            "remove_openvino": (
+                "OpenVINO の削除",
+                "OpenVINO パッケージを削除して約 250 MB のディスク容量を解放しますか？",
+                "🗑 OpenVINO ランタイムを削除中...",
+            ),
+            "install_cuda": (
+                f"NVIDIA {rec_cu.label} のオンデマンド導入",
+                f"お使いの PC に最適な NVIDIA {rec_cu.label} ({rec_cu.tag}) 対応 PyTorch（約 2.8 GB）をダウンロードして導入しますか？\n"
+                f"判定根拠: {rec_cu.reason}\n"
+                "通信環境によっては数分かかります。",
+                f"⚡ NVIDIA {rec_cu.label} ({rec_cu.tag}) ランタイムをダウンロード＆導入中 (約 2.8 GB)",
+            ),
+            "switch_torch_cpu": (
+                "軽量 CPU 版 PyTorch へ切り替え",
+                "CUDA 版 PyTorch を軽量 CPU 版（約 180 MB）へ切り替えて約 3.5 GB の容量を解放しますか？",
+                "↩ 軽量 CPU 版 PyTorch へ切り替え中...",
+            ),
+        }
+        if action not in confirm_map:
+            return
+        dlg_title, dlg_msg, progress_title = confirm_map[action]
+        if not messagebox.askyesno(dlg_title, dlg_msg):
+            return
+
+        # Windows で torch DLL が既にプロセス内へロード済みの場合、ファイルロックを避けるため
+        # 外部ランチャーへ引き継いで「終了 -> 安全に更新 -> 自動再起動」する
+        needs_external_torch_swap = action in ("install_cuda", "switch_torch_cpu") and (
+            "torch" in sys.modules
+        )
+        if needs_external_torch_swap:
+            if not messagebox.askyesno(
+                "自動再起動による安全更新",
+                "PyTorch の DLL を安全に差し替えるため、アプリを一度終了してバックエンド更新ウィンドウを起動し、完了後に自動再起動します。\n続行しますか？",
+            ):
+                return
+            launcher_exe_env = os.environ.get("SURVEILLANCE_LAUNCHER_EXE", "").strip()
+            launcher_exe = Path(launcher_exe_env) if launcher_exe_env else None
+            entry_script = get_app_base_dir() / "yolo_ai_monitor_gui.py"
+            launched = launch_deferred_backend_updater(
+                action=action,
+                relaunch_script=entry_script,
+                wait_pid=os.getpid(),
+                launcher_exe=launcher_exe,
+            )
+            if launched:
+                try:
+                    save_config(self._collect_config_from_ui(), self.config_path)
+                except Exception:
+                    pass
+                self._is_closing = True
+                self.destroy()
+                return
+            self.log("⚠️ 外部アップデータの起動に失敗したため、このウィンドウ内で直接実行を試みます。")
+
+        def _on_done(ok: bool, msg: str, needs_restart: bool) -> None:
+            self.log(f"{'✅' if ok else '❌'} [バックエンド管理] {msg}")
+            if ok:
+                if needs_restart:
+                    messagebox.showinfo(
+                        "反映のため再起動を推奨",
+                        f"{msg}\n\n変更を完全に反映するため、アプリを再起動してください。",
+                    )
+                else:
+                    self.log("🔄 ハードウェア構成を再スキャンしています...")
+                    self._start_async_startup_probe()
+
+        BackendInstallDialog(self, action, progress_title, _on_done)
 
     def _on_device_checkbox_toggled(self, toggled_key: str) -> None:
         """並列推論デバイスチェック変更時：解析実行中ならリアルタイムに追加／離脱させる。"""
         selected_devices = [
             dev for dev in self.hw_devices
-            if self.device_check_vars.get(dev.key) and self.device_check_vars[dev.key].get()
+            if dev.available and self.device_check_vars.get(dev.key) and self.device_check_vars[dev.key].get()
         ]
         if not selected_devices:
             # 最低 1 基は維持する
@@ -1379,7 +1809,12 @@ class SurveillanceAIMonitorApp(ctk.CTk):
     def _update_hw_report_box(self) -> None:
         hw_lines = []
         for dev in self.hw_devices:
-            mark = "★既定" if dev.key == self.default_hw_device.key else "  利用可"
+            if not dev.available:
+                mark = "未導入"
+            elif dev.key == self.default_hw_device.key:
+                mark = "★既定"
+            else:
+                mark = "  利用可"
             hw_lines.append(
                 f"[{mark}] {dev.label}  (backend={dev.backend}, device='{dev.device_arg}')  {dev.detail}"
             )
@@ -1392,11 +1827,11 @@ class SurveillanceAIMonitorApp(ctk.CTk):
         self.text_hw_report.configure(state="disabled")
 
     def _render_package_report(self, report: List[Dict[str, str]]) -> None:
-        lines = [f"{'パッケージ':<18} {'状態':<14} {'バージョン'}", "-" * 54]
+        lines = [f"{'パッケージ':<18} {'状態':<16} {'バージョン'}", "-" * 56]
         missing = []
         for row in report:
-            lines.append(f"{row['package']:<18} {row['status']:<14} {row['version']}")
-            if row["status"] != "OK":
+            lines.append(f"{row['package']:<18} {row['status']:<16} {row['version']}")
+            if row["status"] != "OK" and not row["status"].startswith("任意"):
                 missing.append(row["package"])
         if missing:
             lines.append("")
@@ -1409,6 +1844,20 @@ class SurveillanceAIMonitorApp(ctk.CTk):
         self.text_pkg_report.delete("1.0", "end")
         self.text_pkg_report.insert("1.0", "\n".join(lines))
         self.text_pkg_report.configure(state="disabled")
+
+    def _open_doc_file(self, filename: str) -> None:
+        base = get_app_base_dir()
+        for candidate in (base / filename, base.parent / filename):
+            if candidate.is_file():
+                try:
+                    if os.name == "nt":
+                        os.startfile(str(candidate))  # type: ignore[attr-defined]
+                    else:
+                        open_folder_in_explorer(candidate.parent)
+                    return
+                except Exception:
+                    break
+        messagebox.showinfo("ファイル未検出", f"{filename} が見つかりませんでした。\nGitHub リポジトリをご参照ください:\n{GITHUB_URL}")
 
     def _refresh_package_report(self) -> None:
         self._render_package_report(check_required_packages())
@@ -1608,7 +2057,7 @@ class SurveillanceAIMonitorApp(ctk.CTk):
             self._write_debug_file(f"[{ts_full}] [INFO] {message}")
 
     def _log_startup_diagnostics(self) -> None:
-        dev_names = ", ".join(d.label for d in self.hw_devices)
+        dev_names = ", ".join(d.label for d in self.hw_devices if d.available)
         self.log(f"✅ ハードウェア検出完了: {dev_names}")
         self.log(
             f"🖥️ 推奨デバイス: {self.default_hw_device.label} ({self.default_hw_device.detail})"

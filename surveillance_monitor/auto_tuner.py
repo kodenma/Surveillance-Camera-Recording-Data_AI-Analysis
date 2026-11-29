@@ -176,7 +176,7 @@ def _compute_rule_based_recommendations(
 
     is_4k = (bench.video_width * bench.video_height) > (1920 * 1080)
     total_hours = (bench.total_videos * bench.avg_video_duration_sec) / 3600.0
-    by_key = {d.key: d for d in hw_devices}
+    by_key = {d.key: d for d in hw_devices if d.available}
 
     # 1. 推論デバイス（複数専用アクセラレータの並列実行も自動推奨）
     vram_total = bench.vram_total_mb or 0
@@ -678,8 +678,8 @@ def run_benchmark_and_auto_tune(
 
     # 2. YOLO 実測ベンチマーク（先頭の選択デバイスで計測）
     emit("[2/4] YOLO 実測ベンチマークを実行中...", 0.35)
-    hw_by_label = {d.label: d for d in hw_devices}
-    hw_by_key = {d.key: d for d in hw_devices}
+    hw_by_label = {d.label: d for d in hw_devices if d.available}
+    hw_by_key = {d.key: d for d in hw_devices if d.available}
     if current_cfg.selected_device_keys and current_cfg.selected_device_keys[0] in hw_by_key:
         bench_hw = hw_by_key[current_cfg.selected_device_keys[0]]
     else:

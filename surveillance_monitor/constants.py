@@ -1,7 +1,7 @@
 """アプリケーション全体で使用する定数・デフォルト値定義。"""
 
 APP_TITLE = "防犯カメラ AI 異常検知システム (YOLO + LM Studio)"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 GITHUB_URL = "https://github.com/kodenma/Surveillance-Camera-Recording-Data_AI-Analysis"
 
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mkv", ".mov", ".m4v", ".ts")

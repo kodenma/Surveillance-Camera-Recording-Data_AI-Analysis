@@ -22,12 +22,16 @@ def _run_cli(args: argparse.Namespace) -> int:
     devices, default_dev, notes = detect_hardware_devices()
     print("=== 検出されたデバイス ===")
     for dev in devices:
-        mark = "*" if dev.key == default_dev.key else " "
-        print(f" [{mark}] {dev.key:<10} | {dev.label} | device='{dev.device_arg}' | {dev.detail}")
+        if dev.available:
+            mark = "*" if dev.key == default_dev.key else " "
+            print(f" [{mark}] {dev.key:<10} | {dev.label} | device='{dev.device_arg}' | {dev.detail}")
+        else:
+            print(f" [未導入] {dev.key:<10} | {dev.label} | {dev.detail}")
     for note in notes:
         print(f"  ※ {note}")
 
-    by_key = {d.key.lower(): d for d in devices}
+    by_key = {d.key.lower(): d for d in devices if d.available}
+    uninstalled_by_key = {d.key.lower(): d for d in devices if not d.available}
     selected_devs = []
     raw_dev_spec = (args.devices or args.device or "").strip()
     if raw_dev_spec:
@@ -38,6 +42,12 @@ def _run_cli(args: argparse.Namespace) -> int:
             if key in by_key:
                 if by_key[key] not in selected_devs:
                     selected_devs.append(by_key[key])
+            elif key in uninstalled_by_key:
+                print(
+                    f"❌ デバイス '{key}' ({uninstalled_by_key[key].label}) は未導入です。"
+                    "GUIの「環境・情報」タブまたはデバイスボタンからオンデマンド導入してください。"
+                )
+                return 2
             else:
                 print(f"❌ 不明なデバイス指定 '{key}'。有効値: {', '.join(by_key.keys())}")
                 return 2

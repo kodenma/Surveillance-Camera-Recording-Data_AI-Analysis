@@ -45,7 +45,7 @@
 フォルダ内の **`setup_windows.bat`** をダブルクリックして実行します。
 
 - Windows の 260 文字パス長制限（MAX_PATH）を回避するため、`%LOCALAPPDATA%\SurveillanceAIMonitor\venv` に仮想環境を自動構築します。
-- NVIDIA GPU の有無を自動判定し、RTX 50 系（Blackwell）を含む CUDA 12.8 対応 PyTorch または標準 PyTorch と依存ライブラリを一括導入します。
+- NVIDIA GPU の有無・ドライバ版・GPU 世代（Compute Capability）を自動判定し、**CUDA 13.2 (`cu132`) / CUDA 13.0 (`cu130`) / CUDA 12.8 (`cu128`) / 軽量 CPU 版**から最適な PyTorch を自動導入します。
 
 手動で構築する場合:
 ```cmd
@@ -84,34 +84,31 @@ LM Studio のモデル読み込み設定で以下を調整すると、複数フ�
 
 ---
 
-## 📦 Windows 用 EXE ファイル化（ビルド手順）
+## 📦 Windows 用 EXE 配布版（オンデマンド自動ダウンロード対応・超軽量）
 
-Python 環境が入っていない他の Windows 11 PC へ配布する場合は、**`build_exe.bat`** を実行してください。  
-（`customtkinter`・`ultralytics`・`openvino` のプラグイン DLL 一式を漏れなく同梱してビルドします）
+Python 環境が入っていない他の Windows 11 PC でも、**GitHub Releases** から `SurveillanceAIMonitor-v2.0.1-win64.zip`（**約 11 MB**）をダウンロード＆展開し、中の **`SurveillanceAIMonitor.exe`** をダブルクリックするだけで起動できます。
 
-```cmd
-pyinstaller --noconfirm --clean --onedir --windowed --noupx --name "SurveillanceAIMonitor" ^
-  --collect-all customtkinter --collect-all ultralytics --collect-all openvino --collect-all cv2 ^
-  --collect-submodules surveillance_monitor --hidden-import PIL._tkinter_finder --exclude-module pytest ^
-  yolo_ai_monitor_gui.py
-```
+- **初回起動ウィザード**: Python 3.12 と基本ランタイム（約 350 MB）を `%LOCALAPPDATA%\SurveillanceAIMonitor\venv` へ自動構築します。
+- **オンデマンド導入（CUDA 13 / 12.8 自動判定）**: **OpenVINO（Intel NPU / iGPU / CPU 高速化・約 250 MB）** や **NVIDIA CUDA（ドライバ 595+＆Turing 以降なら CUDA 13.2、580+ なら CUDA 13.0、旧ドライバ／GTX 10 系なら CUDA 12.8 を自動選択・約 2.8 GB）** を、初回ウィザードまたはアプリ画面の「並列推論デバイス」ボタン／「ℹ️ 環境・情報」タブから**使うときだけ自動ダウンロード**できます。
 
-完了後、`dist\SurveillanceAIMonitor` フォルダ全体を ZIP 圧縮して他 PC へ配布できます（**`.exe` 単体だけでは `_internal` フォルダが不足して起動しないため、必ずフォルダ全体で移動してください**）。
+自分でビルドする場合は **`build_exe.bat`** を実行してください（約 15 秒で軽量ランチャー EXE と Release 用 ZIP を自動生成します。オフライン全同梱版が必要な場合は `build_exe.bat --full`）。
 
 ---
 
 ## 📁 プロジェクト構成
 
 ```text
+├── launcher.py                  # 超軽量ランチャー EXE (初回自動構築・オンデマンドDL)
 ├── yolo_ai_monitor_gui.py       # メインエントリポイント (GUI / CLI 両対応)
 ├── yolo_ai_monitor_gui_beta.py  # 互換ランチャー（メイン版へ統合済み）
 ├── setup_windows.bat            # Windows 向け自動セットアップ
 ├── start_monitor.bat            # GUI ワンクリック起動
-├── build_exe.bat                # PyInstaller EXE ビルド
+├── build_exe.bat                # 超軽量ランチャー EXE & Release ZIP ビルド
 ├── requirements.txt             # 依存ライブラリ一覧
 ├── surveillance_monitor/        # コアモジュール群
-│   ├── constants.py             # COCO全80クラス・既定プロンプト等
+│   ├── constants.py             # COCO全80クラス・YOLO26ラインナップ・既定プロンプト等
 │   ├── config.py                # 設定データモデル・config.json 永続化・検証
+│   ├── runtime_manager.py       # オンデマンド環境管理 (uv / Python / OpenVINO / CUDA 12.8)
 │   ├── system_utils.py          # マルチHW検出・日本語パス保存・スリープ抑止
 │   ├── video_utils.py           # 動画走査・撮影日時復元・高速デコード
 │   ├── detector.py              # YOLO推論・OpenVINOキャッシュ・静止物体追跡
@@ -134,7 +131,8 @@ pyinstaller --noconfirm --clean --onedir --windowed --noupx --name "Surveillance
 
 ## 📄 ライセンス (License)
 
-本プロジェクトのソースコードは [AGPL-3.0 License](LICENSE) のもとで公開されています。
+本プロジェクトのソースコードは [AGPL-3.0 License](LICENSE) のもとで公開されています（無保証・AGPL-3.0 条件での複製・改変・再配布可）。  
+同梱ランタイムおよび外部ライブラリの著作権・ライセンス一覧は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
 
 - **YOLO (Ultralytics):** 本プログラムは Ultralytics YOLO を使用しており、AGPL-3.0 に基づいて利用・配布されます。
 - **LM Studio:** 本ツールはローカルで動作する LM Studio の OpenAI 互換 API と通信して動作します。LM Studio 本体の利用に関しては、LM Studio の利用規約に従ってください。

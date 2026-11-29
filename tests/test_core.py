@@ -421,4 +421,71 @@ def test_auto_tuner_yolo26m_preservation_and_low_ram_cap():
     assert rec["vlm_batch_size"] <= 8         # 8GB RAM 環境ではバッチ上限 8 枚
 
 
+def test_runtime_manager_and_data_dir_override(tmp_path: Path, monkeypatch):
+    from surveillance_monitor.runtime_manager import (
+        _read_dist_version_from_site_packages,
+        get_backend_status,
+    )
+    from surveillance_monitor.system_utils import get_writable_data_dir
+
+    # SURVEILLANCE_DATA_DIR 優先解決の検証
+    custom_data = tmp_path / "portable_data"
+    monkeypatch.setenv("SURVEILLANCE_DATA_DIR", str(custom_data))
+    assert get_writable_data_dir() == custom_data
+    assert custom_data.is_dir()
+
+    # 空 venv の判定（venv_ready=False, missing_core_packages が埋まること）
+    empty_venv = tmp_path / "empty_venv"
+    st_empty = get_backend_status(venv_dir=empty_venv)
+    assert st_empty.venv_ready is False
+    assert "torch" in st_empty.missing_core_packages
+    assert st_empty.openvino_installed is False
+    assert st_empty.cuda_installed is False
+
+    # dist-info 直接スキャンの検証（CPU版 vs CUDA版 / OpenVINO有無）
+    fake_sp = tmp_path / "fake_venv" / "Lib" / "site-packages"
+    fake_sp.mkdir(parents=True)
+    (fake_sp / "torch-2.11.0+cu128.dist-info").mkdir()
+    (fake_sp / "openvino-2026.4.1.dist-info").mkdir()
+    (fake_sp / "opencv_python-5.1.0.dist-info").mkdir()
+    assert _read_dist_version_from_site_packages(fake_sp, "torch") == "2.11.0+cu128"
+    assert _read_dist_version_from_site_packages(fake_sp, "openvino") == "2026.4.1"
+    assert _read_dist_version_from_site_packages(fake_sp, "opencv-python") == "5.1.0"
+
+
+def test_cuda_auto_selection_matrix():
+    from surveillance_monitor.runtime_manager import (
+        _cuda_install_fallback_plans,
+        select_optimal_cuda_plan,
+    )
+
+    # 1. RTX 5060 (Blackwell CC 12.0) + Driver 621.40 -> CUDA 13.2 (cu132)
+    p5060 = select_optimal_cuda_plan("NVIDIA GeForce RTX 5060 Laptop GPU", "621.40", "12.0")
+    assert p5060.tag == "cu132"
+    assert [p.tag for p in _cuda_install_fallback_plans(p5060)] == ["cu132", "cu130", "cu128"]
+
+    # 2. RTX 4070 (Ada CC 8.9) + Driver 582.10 -> CUDA 13.0 (cu130)
+    p4070 = select_optimal_cuda_plan("NVIDIA GeForce RTX 4070", "582.10", "8.9")
+    assert p4070.tag == "cu130"
+    assert [p.tag for p in _cuda_install_fallback_plans(p4070)] == ["cu130", "cu128"]
+
+    # 3. RTX 3060 (Ampere CC 8.6) + 旧ドライバ 566.36 (<580) -> CUDA 12.8 (cu128)
+    p3060_old = select_optimal_cuda_plan("NVIDIA GeForce RTX 3060", "566.36", "8.6")
+    assert p3060_old.tag == "cu128"
+
+    # 4. GTX 1080 (Pascal CC 6.1) + 新ドライバ 600.00 -> CUDA 13 非対応のため CUDA 12.8
+    p1080 = select_optimal_cuda_plan("NVIDIA GeForce GTX 1080", "600.00", "6.1")
+    assert p1080.tag == "cu128"
+
+    # 5. GTX 1660 (Turing CC 7.5) + Driver 596.00 -> CUDA 13.2 (Turing は 13 対応)
+    p1660 = select_optimal_cuda_plan("NVIDIA GeForce GTX 1660", "596.00", "7.5")
+    assert p1660.tag == "cu132"
+
+    # 6. compute_cap 取得不可環境での GTX 1070 名前フォールバック -> CUDA 12.8
+    p1070_name = select_optimal_cuda_plan("NVIDIA GeForce GTX 1070", "600.00", None)
+    assert p1070_name.tag == "cu128"
+
+
+
+
 

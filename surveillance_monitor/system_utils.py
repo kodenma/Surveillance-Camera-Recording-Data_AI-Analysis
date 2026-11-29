@@ -89,6 +89,15 @@ def get_app_base_dir() -> Path:
 
 def get_writable_data_dir() -> Path:
     """設定・モデルキャッシュ・デバッグログ用の書き込み可能ディレクトリを返す。"""
+    override_dir = os.environ.get("SURVEILLANCE_DATA_DIR", "").strip()
+    if override_dir:
+        try:
+            p = Path(override_dir)
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+        except Exception:
+            pass
+
     candidate = get_app_base_dir()
     try:
         probe = candidate / ".app_write_test.tmp"
@@ -183,19 +192,22 @@ def get_cpu_brand_name() -> str:
 
 @dataclass
 class HardwareDevice:
-    """検出された推論デバイス情報。"""
+    """検出された推論デバイス情報（未導入バックエンドのオンデマンド導入候補も含む）。"""
 
-    key: str  # "cuda", "ov_gpu", "ov_npu", "ov_cpu", "torch_cpu"
+    key: str  # "cuda", "ov_gpu", "ov_npu", "ov_cpu", "torch_cpu", "ov_install"
     label: str  # GUI表示ラベル
     backend: str  # "pytorch" or "openvino"
-    device_arg: str  # Ultralytics predict() の device 引数 ("cuda:0", "intel:gpu", "intel:npu", "intel:cpu", "cpu")
+    device_arg: str  # Ultralytics predict() の device 引数 ("cuda:0", "xpu", "npu", "cpu")
     available: bool
     detail: str = ""
+    install_backend: Optional[str] = None  # 未導入時にオンデマンド導入できるキー ("cuda" / "openvino")
 
 
 def detect_hardware_devices() -> Tuple[List[HardwareDevice], HardwareDevice, List[str]]:
     """
     実行PCで利用可能な推論デバイスを正確に検出する。
+    軽量 CPU 版 PyTorch 導入時は不要な torch import を避けつつ NVIDIA GPU を検出し、
+    未導入の CUDA 12.8 / OpenVINO はオンデマンド導入候補 (available=False) として提示する。
 
     Returns:
         (全検出リスト, 推奨デフォルトデバイス, 診断メッセージ一覧)
@@ -205,52 +217,72 @@ def detect_hardware_devices() -> Tuple[List[HardwareDevice], HardwareDevice, Lis
     cpu_brand = get_cpu_brand_name()
 
     # 1. NVIDIA CUDA (PyTorch) の実動作チェック
+    #    軽量 CPU 版 torch のときは torch を import せず起動高速化＆DLLロック回避を行う
     cuda_ready = False
     nvidia_gpu_name = ""
     nvidia_vram_mb = 0
+    torch_has_cuda_build = False
     try:
-        import torch
+        torch_ver = importlib.metadata.version("torch")
+        torch_has_cuda_build = "+cu" in torch_ver.lower()
+    except Exception:
+        torch_has_cuda_build = True  # メタデータ不明環境では従来通り確認
 
-        if torch.cuda.is_available():
-            nvidia_gpu_name = torch.cuda.get_device_name(0)
-            props = torch.cuda.get_device_properties(0)
-            nvidia_vram_mb = int(props.total_memory // (1024 * 1024))
-            # sm_120 (RTX 50系) 等のカーネル互換性を実際に1要素テンソル演算で検証
-            try:
-                t = torch.zeros(1, device="cuda:0")
-                _ = (t + 1).item()
-                cuda_ready = True
+    if torch_has_cuda_build:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                nvidia_gpu_name = torch.cuda.get_device_name(0)
+                props = torch.cuda.get_device_properties(0)
+                nvidia_vram_mb = int(props.total_memory // (1024 * 1024))
+                # sm_120 (RTX 50系) 等のカーネル互換性を実際に1要素テンソル演算で検証
+                try:
+                    t = torch.zeros(1, device="cuda:0")
+                    _ = (t + 1).item()
+                    cuda_ready = True
+                    devices.append(
+                        HardwareDevice(
+                            key="cuda",
+                            label=f"NVIDIA dGPU ({nvidia_gpu_name})",
+                            backend="pytorch",
+                            device_arg="cuda:0",
+                            available=True,
+                            detail=f"CUDA {torch.version.cuda} / VRAM {nvidia_vram_mb} MB",
+                        )
+                    )
+                except Exception as kernel_err:
+                    notes.append(
+                        f"NVIDIA GPU ({nvidia_gpu_name}) を検出しましたが、PyTorch CUDA カーネルが非互換です: {kernel_err}"
+                    )
+        except Exception as exc:
+            notes.append(f"PyTorch CUDA 検出エラー: {exc}")
+
+    # nvidia-smi で GPU 自体が存在するか補助確認（未導入時は最適な CUDA 13/12.8 導入候補を提示）
+    if not cuda_ready:
+        try:
+            from .runtime_manager import detect_nvidia_gpu_info, select_optimal_cuda_plan
+
+            nv_info = detect_nvidia_gpu_info()
+            if nv_info is not None:
+                nvidia_gpu_name = nv_info.name
+                nvidia_vram_mb = nv_info.vram_mb
+                plan = select_optimal_cuda_plan(
+                    nv_info.name, nv_info.driver_version, nv_info.compute_cap
+                )
                 devices.append(
                     HardwareDevice(
                         key="cuda",
-                        label=f"NVIDIA dGPU ({nvidia_gpu_name})",
+                        label=f"NVIDIA dGPU ({nv_info.name})",
                         backend="pytorch",
                         device_arg="cuda:0",
-                        available=True,
-                        detail=f"CUDA {torch.version.cuda} / VRAM {nvidia_vram_mb} MB",
+                        available=False,
+                        detail=f"VRAM {nv_info.vram_mb} MB / {plan.label} 未導入（クリックで自動DL・約2.8GB）",
+                        install_backend="cuda",
                     )
                 )
-            except Exception as kernel_err:
                 notes.append(
-                    f"NVIDIA GPU ({nvidia_gpu_name}) を検出しましたが、PyTorch CUDA カーネルが非互換です: {kernel_err}"
-                )
-    except Exception as exc:
-        notes.append(f"PyTorch CUDA 検出エラー: {exc}")
-
-    # nvidia-smi で GPU 自体が存在するか補助確認（CPU版PyTorch導入時の案内用）
-    if not cuda_ready:
-        try:
-            res = subprocess.run(
-                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                **subprocess_no_window_kwargs(),
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                line = res.stdout.strip().splitlines()[0]
-                notes.append(
-                    f"NVIDIA GPU ({line}) が搭載されていますが CUDA版 PyTorch が有効ではありません（CUDAを使う場合は cu128 等のPyTorchを導入してください）。"
+                    f"NVIDIA GPU ({nv_info.name}, {nv_info.vram_mb}MB) を検出しました。{plan.label} ({plan.tag}) は未導入ですが、画面上のボタンからオンデマンドで自動ダウンロード・有効化できます（{plan.reason}）。"
                 )
         except Exception:
             pass
@@ -321,6 +353,21 @@ def detect_hardware_devices() -> Tuple[List[HardwareDevice], HardwareDevice, Lis
                     detail=cpu_brand,
                 )
             )
+    except ModuleNotFoundError:
+        devices.append(
+            HardwareDevice(
+                key="ov_install",
+                label="OpenVINO (NPU / iGPU / CPU高速化)",
+                backend="openvino",
+                device_arg="cpu",
+                available=False,
+                detail="未導入（クリックで自動DL・約250MB）",
+                install_backend="openvino",
+            )
+        )
+        notes.append(
+            "OpenVINO は未導入です（画面上のボタンからオンデマンド導入すると Intel NPU / iGPU / CPU 推論が高速化します）。"
+        )
     except Exception as exc:
         notes.append(f"OpenVINO 初期化スキップ: {exc}")
 
@@ -336,11 +383,8 @@ def detect_hardware_devices() -> Tuple[List[HardwareDevice], HardwareDevice, Lis
         )
     )
 
-    # 推奨デフォルト選定：
-    # - VRAM 10GB以上の大型dGPU: NVIDIA CUDA を推奨
-    # - VRAM 8GB以下のdGPU環境で Intel NPU / iGPU がある場合:
-    #   LM Studio が dGPU VRAM を大きく使用するため、YOLO は Intel NPU (> iGPU) を推奨し VRAM 競合を回避
-    by_key = {d.key: d for d in devices}
+    # 推奨デフォルト選定（available=True のデバイスのみ対象）：
+    by_key = {d.key: d for d in devices if d.available}
     if "cuda" in by_key and nvidia_vram_mb >= 10000:
         default_dev = by_key["cuda"]
     elif "ov_npu" in by_key:
@@ -362,26 +406,30 @@ def detect_hardware_devices() -> Tuple[List[HardwareDevice], HardwareDevice, Lis
     else:
         default_dev = by_key["torch_cpu"]
 
-    if not ov_available:
-        notes.append("OpenVINO が利用不可のため、PyTorch バックエンドを使用します。")
-
     return devices, default_dev, notes
 
 
 def check_required_packages() -> List[Dict[str, str]]:
-    """必須ライブラリのインストール状態とバージョンを診断する。"""
+    """必須・任意ライブラリのインストール状態とバージョンを診断する（不要な重 import を避ける）。"""
+    optional_pkgs = {"openvino"}
     report = []
     for module_name, pip_name in REQUIRED_PACKAGES.items():
         status = "OK"
         version = "-"
         try:
-            mod = importlib.import_module(module_name)
+            version = importlib.metadata.version(pip_name)
+        except importlib.metadata.PackageNotFoundError:
+            status = "任意 (未導入)" if pip_name in optional_pkgs else "未導入"
+        except Exception:
             try:
-                version = importlib.metadata.version(pip_name)
-            except Exception:
+                mod = importlib.import_module(module_name)
                 version = str(getattr(mod, "__version__", "installed"))
-        except Exception as exc:
-            status = f"未導入 ({exc.__class__.__name__})"
+            except Exception as exc:
+                status = (
+                    "任意 (未導入)"
+                    if pip_name in optional_pkgs
+                    else f"未導入 ({exc.__class__.__name__})"
+                )
         report.append(
             {
                 "module": module_name,

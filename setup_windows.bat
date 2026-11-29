@@ -1,6 +1,8 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+set "APP_DIR=%~dp0"
+if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
+cd /d "%APP_DIR%"
 
 echo ==================================================
 echo  Surveillance AI Monitor - Windows Setup
@@ -53,14 +55,20 @@ if not exist "%VENV_DIR%\Scripts\python.exe" (
 echo [2/4] Upgrading pip...
 "%VENV_DIR%\Scripts\python.exe" -m pip install --upgrade pip
 
-echo [3/4] Installing PyTorch...
+echo [3/4] Installing PyTorch (Auto-selecting CUDA 13.2 / 13.0 / 12.8 / CPU)...
 where nvidia-smi >nul 2>&1
 if %errorlevel%==0 (
-  echo NVIDIA GPU detected. Installing PyTorch with CUDA 12.8...
-  "%VENV_DIR%\Scripts\pip.exe" install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+  for /f "usebackq delims=" %%U in (`"%VENV_DIR%\Scripts\python.exe" -c "import sys; sys.path.insert(0, '.'); from surveillance_monitor.runtime_manager import detect_nvidia_gpu_info, select_optimal_cuda_plan; i=detect_nvidia_gpu_info(); p=select_optimal_cuda_plan(i.name if i else None, i.driver_version if i else None, i.compute_cap if i else None); print(p.index_url)"`) do set "TORCH_INDEX_URL=%%U"
+  if not defined TORCH_INDEX_URL set "TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128"
+  echo NVIDIA GPU detected. Selected PyTorch index: %TORCH_INDEX_URL%
+  "%VENV_DIR%\Scripts\pip.exe" install torch torchvision --index-url %TORCH_INDEX_URL%
+  if errorlevel 1 (
+    echo [WARNING] Primary CUDA install failed. Falling back to CUDA 12.8...
+    "%VENV_DIR%\Scripts\pip.exe" install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+  )
 ) else (
-  echo No NVIDIA GPU detected. Installing standard PyTorch...
-  "%VENV_DIR%\Scripts\pip.exe" install torch torchvision
+  echo No NVIDIA GPU detected. Installing lightweight CPU PyTorch...
+  "%VENV_DIR%\Scripts\pip.exe" install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 )
 
 echo [4/4] Installing dependencies from requirements.txt...
